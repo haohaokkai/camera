@@ -1,21 +1,19 @@
 {
   "camera_urls": [
-    "rtsp://admin:@192.168.10.10:554/"
+    "rtsp://admin:@192.168.10.10:554/",
+    "rtsp://admin:@192.168.10.11:554/",
+    "rtsp://admin:@192.168.10.12:554/",
+    "rtsp://admin:@192.168.10.13:554/",
+    "rtsp://admin:@192.168.10.14:554/",
+    "rtsp://admin:@192.168.10.15:554/"
   ],
   "save_root_dir": "E:/camera_img",
   "capture_interval": 2.0,
   "jpeg_quality": 90,
   "resize_width": 0,
   "resize_height": 0,
-  "comment": "已配置摄像头 192.168.10.10 (用户名:admin 密码:空)",
+  "comment": "已配置6个摄像头 192.168.10.10-15 (用户名:admin 密码:空)",
   "comment2": "图片保存格式: save_root_dir/日期/摄像头IP/IP_时间.jpg",
   "comment3": "jpeg_quality: 图片质量 1-100，推荐60-85，默认75",
-  "comment4": "resize_width/height: 缩放分辨率，0表示不缩放",
-  "camera_info": {
-    "ip": "192.168.10.10",
-    "username": "admin",
-    "password": "",
-    "ports": [80, 554, 8000, 8899, 34567],
-    "protocols": ["RTSP", "HTTP", "ONVIF"]
-  }
+  "comment4": "resize_width/height: 缩放分辨率，0表示不缩放"
 }
