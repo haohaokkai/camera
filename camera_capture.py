@@ -1,117 +1,28 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-网络摄像头扫描和图像捕获程序
-支持自动扫描同网段内的网络摄像头，并每秒捕获图像保存到本地
+网络摄像头图像捕获程序
+从配置文件读取摄像头URL，按指定间隔捕获图像并保存到本地
 """
 
 import cv2
-import socket
 import threading
 import time
 import os
+import sys
 from datetime import datetime
-from concurrent.futures import ThreadPoolExecutor, as_completed
-import ipaddress
 import json
 import re
 from urllib.parse import urlparse
-
-
-class CameraScanner:
-    """网络摄像头扫描器"""
-    
-    def __init__(self, network_range=None, timeout=0.5):
-        """
-        初始化扫描器
-        :param network_range: 网络范围，如 '192.168.1.0/24'
-        :param timeout: 连接超时时间（秒）
-        """
-        self.network_range = network_range or self._get_local_network()
-        self.timeout = timeout
-        self.camera_ports = [554, 8554, 34567, 37777, 80, 8080, 8000, 88, 5000]  # 常见摄像头端口（包含大华等私有协议端口）
-        
-    def _get_local_network(self):
-        """获取本地网络范围"""
-        try:
-            # 获取本机IP
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.connect(("8.8.8.8", 80))
-            local_ip = s.getsockname()[0]
-            s.close()
-            
-            # 假设是C类网络
-            ip_parts = local_ip.split('.')
-            network = f"{ip_parts[0]}.{ip_parts[1]}.{ip_parts[2]}.0/24"
-            print(f"[信息] 检测到本地网络: {network}")
-            return network
-        except Exception as e:
-            print(f"[警告] 无法检测本地网络: {e}")
-            return "192.168.1.0/24"
-    
-    def _check_port(self, ip, port):
-        """检查指定IP的端口是否开放"""
-        try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(self.timeout)
-            result = sock.connect_ex((ip, port))
-            sock.close()
-            return result == 0
-        except:
-            return False
-    
-    def _check_host(self, ip):
-        """检查主机是否可能是摄像头"""
-        ip_str = str(ip)
-        open_ports = []
-        
-        for port in self.camera_ports:
-            if self._check_port(ip_str, port):
-                open_ports.append(port)
-        
-        return (ip_str, open_ports) if open_ports else None
-    
-    def scan_network(self, max_workers=50):
-        """
-        扫描网络中的摄像头
-        :param max_workers: 最大并发线程数
-        :return: 摄像头列表 [(ip, [ports]), ...]
-        """
-        print(f"[信息] 开始扫描网络: {self.network_range}")
-        cameras = []
-        
-        try:
-            network = ipaddress.IPv4Network(self.network_range, strict=False)
-            total_ips = network.num_addresses - 2  # 排除网络地址和广播地址
-            
-            print(f"[信息] 共需扫描 {total_ips} 个IP地址...")
-            
-            with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                # 跳过网络地址和广播地址
-                futures = {executor.submit(self._check_host, ip): ip 
-                          for ip in list(network.hosts())}
-                
-                completed = 0
-                for future in as_completed(futures):
-                    completed += 1
-                    if completed % 50 == 0:
-                        print(f"[进度] 已扫描: {completed}/{total_ips}")
-                    
-                    result = future.result()
-                    if result:
-                        ip, ports = result
-                        print(f"[发现] 找到可能的摄像头: {ip} - 开放端口: {ports}")
-                        cameras.append(result)
-            
-            print(f"[完成] 扫描完成，共发现 {len(cameras)} 个可能的摄像头")
-        except Exception as e:
-            print(f"[错误] 扫描网络时出错: {e}")
-        
-        return cameras
+from concurrent.futures import ThreadPoolExecutor
+from queue import Queue
 
 
 class CameraCapture:
     """摄像头图像捕获器"""
+    
+    # 预编译正则表达式
+    _IP_PATTERN = re.compile(r'\b(?:\d{1,3}\.){3}\d{1,3}\b')
     
     def __init__(self, camera_urls, save_root_dir="captured_images", capture_interval=1.0, 
                  jpeg_quality=75, resize_width=0, resize_height=0):
@@ -132,6 +43,15 @@ class CameraCapture:
         self.resize_height = resize_height
         self.is_running = False
         self.capture_threads = []
+        
+        # JPEG编码参数（预生成，避免重复创建）
+        self.jpeg_encode_params = [cv2.IMWRITE_JPEG_QUALITY, self.jpeg_quality]
+        
+        # 异步文件写入线程池（最多4个线程）
+        self.write_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="FileWriter")
+        
+        # IP地址缓存
+        self.ip_cache = {}
         
         # 创建保存根目录
         if not os.path.exists(save_root_dir):
@@ -156,10 +76,9 @@ class CameraCapture:
             if hostname:
                 return hostname
             
-            # 备用方法：使用正则表达式
+            # 备用方法：使用预编译的正则表达式
             # 匹配 IP:port 或 @IP:port 格式
-            ip_pattern = r'\b(?:\d{1,3}\.){3}\d{1,3}\b'
-            match = re.search(ip_pattern, url)
+            match = self._IP_PATTERN.search(url)
             if match:
                 return match.group(0)
         except Exception as e:
@@ -167,55 +86,16 @@ class CameraCapture:
         
         return "unknown"
     
-    def _generate_urls(self, ip, ports):
-        """根据IP和端口生成可能的RTSP/HTTP URL"""
-        urls = []
-        
-        # 常见RTSP URL格式
-        rtsp_paths = [
-            "/",
-            "/stream",
-            "/live",
-            "/h264",
-            "/video",
-            "/ch0",
-            "/ch01",
-            "/cam/realmonitor?channel=1&subtype=0",  # 大华主码流
-            "/cam/realmonitor?channel=1&subtype=1",  # 大华子码流
-            "/Streaming/Channels/1",  # 海康主码流
-            "/Streaming/Channels/101",  # 海康子码流
-            "/axis-media/media.amp",
-            "/onvif1",
-            "/stream1",
-        ]
-        
-        # 如果检测到34567或37777端口（大华等私有协议），同时尝试554端口的RTSP
-        if 34567 in ports or 37777 in ports:
-            print(f"[检测] {ip} 发现私有协议端口，将尝试标准RTSP端口554")
-            # 大华摄像头的标准RTSP路径
-            urls.extend([
-                f"rtsp://{ip}:554/cam/realmonitor?channel=1&subtype=0",
-                f"rtsp://{ip}:554/cam/realmonitor?channel=1&subtype=1",
-                f"rtsp://{ip}:554/live",
-                f"rtsp://{ip}:554/",
-            ])
-        
-        for port in ports:
-            if port in [554, 8554]:  # RTSP端口
-                for path in rtsp_paths:
-                    urls.append(f"rtsp://{ip}:{port}{path}")
-            elif port in [80, 8080, 8000, 88, 5000]:  # HTTP端口
-                urls.append(f"http://{ip}:{port}/video")
-                urls.append(f"http://{ip}:{port}/mjpeg")
-        
-        return urls
-    
     def _try_connect(self, url, max_attempts=3):
         """尝试连接到摄像头"""
         for attempt in range(max_attempts):
             try:
                 cap = cv2.VideoCapture(url)
                 if cap.isOpened():
+                    # 优化VideoCapture参数
+                    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # 最小缓冲区，获取最新帧
+                    cap.set(cv2.CAP_PROP_FPS, 15)  # 降低帧率减少带宽
+                    
                     ret, frame = cap.read()
                     if ret and frame is not None:
                         print(f"[成功] 连接到摄像头: {url}")
@@ -226,12 +106,23 @@ class CameraCapture:
             time.sleep(0.5)
         return None
     
+    def _async_save_image(self, filepath, frame, file_info):
+        """异步保存图像（在线程池中执行）"""
+        try:
+            cv2.imwrite(filepath, frame, self.jpeg_encode_params)
+            file_size = os.path.getsize(filepath) / 1024
+            print(f"[保存] {file_info} ({file_size:.1f}KB)")
+        except Exception as e:
+            print(f"[错误] 保存图像失败 {filepath}: {e}")
+    
     def _capture_from_camera(self, camera_id, url):
         """从单个摄像头持续捕获图像"""
         print(f"[启动] 开始捕获摄像头 {camera_id}: {url}")
         
-        # 从URL提取IP地址
-        camera_ip = self._extract_ip_from_url(url)
+        # 从URL提取IP地址（使用缓存）
+        if url not in self.ip_cache:
+            self.ip_cache[url] = self._extract_ip_from_url(url)
+        camera_ip = self.ip_cache[url]
         print(f"[信息] 摄像头IP: {camera_ip}")
         
         cap = self._try_connect(url)
@@ -242,58 +133,65 @@ class CameraCapture:
         last_capture_time = time.time()
         current_date = None
         camera_dir = None
+        created_dirs = set()  # 已创建的目录缓存
+        
+        # 智能帧率控制：根据捕获间隔动态调整读取频率
+        read_interval = min(0.1, self.capture_interval / 10)  # 最少0.1秒读取一次
         
         try:
             while self.is_running:
-                # 持续读取帧，保持缓冲区清空，确保获取最新画面
-                ret, frame = cap.read()
-                
-                if not ret or frame is None:
-                    print(f"[警告] 摄像头 {camera_id} ({camera_ip}) 读取帧失败，尝试重连...")
-                    cap.release()
-                    cap = self._try_connect(url)
-                    if not cap:
-                        print(f"[错误] 摄像头 {camera_id} ({camera_ip}) 重连失败，停止捕获")
-                        break
-                    continue
-                
                 current_time = time.time()
                 
-                # 按设定间隔保存图像
-                if current_time - last_capture_time >= self.capture_interval:
-                    now = datetime.now()
-                    date_str = now.strftime("%Y-%m-%d")
-                    time_str = now.strftime("%H%M%S")
+                # 智能读取：只在需要捕获前读取帧
+                if current_time - last_capture_time >= self.capture_interval - 0.1:
+                    ret, frame = cap.read()
                     
-                    # 如果日期变了，创建新的日期文件夹
-                    if date_str != current_date:
-                        current_date = date_str
-                        # 文件夹结构: 根目录/日期/摄像头IP/
-                        camera_dir = os.path.join(self.save_root_dir, date_str, camera_ip)
-                        if not os.path.exists(camera_dir):
-                            os.makedirs(camera_dir)
-                            print(f"[信息] 创建目录: {camera_dir}")
+                    if not ret or frame is None:
+                        print(f"[警告] 摄像头 {camera_id} ({camera_ip}) 读取帧失败，尝试重连...")
+                        cap.release()
+                        cap = self._try_connect(url)
+                        if not cap:
+                            print(f"[错误] 摄像头 {camera_id} ({camera_ip}) 重连失败，停止捕获")
+                            break
+                        continue
                     
-                    # 如果需要缩放
-                    save_frame = frame
-                    if self.resize_width > 0 and self.resize_height > 0:
-                        save_frame = cv2.resize(frame, (self.resize_width, self.resize_height))
-                    
-                    # 文件名格式: IP_时间.jpg
-                    filename = f"{camera_ip}_{time_str}.jpg"
-                    filepath = os.path.join(camera_dir, filename)
-                    
-                    # 保存图像，使用JPEG压缩质量参数
-                    cv2.imwrite(filepath, save_frame, [cv2.IMWRITE_JPEG_QUALITY, self.jpeg_quality])
-                    
-                    # 获取文件大小
-                    file_size = os.path.getsize(filepath) / 1024  # KB
-                    print(f"[保存] {date_str}/{camera_ip}/{filename} ({file_size:.1f}KB)")
-                    
-                    last_capture_time = current_time
-                
-                # 短暂休眠，避免CPU占用过高
-                time.sleep(0.03)  # 约30fps的读取速度
+                    # 按设定间隔保存图像
+                    if current_time - last_capture_time >= self.capture_interval:
+                        now = datetime.now()
+                        date_str = now.strftime("%Y-%m-%d")
+                        time_str = now.strftime("%H%M%S")
+                        
+                        # 如果日期变了，创建新的日期文件夹
+                        if date_str != current_date:
+                            current_date = date_str
+                            camera_dir = os.path.join(self.save_root_dir, date_str, camera_ip)
+                        
+                        # 使用try-except代替exists检查（更快）
+                        if camera_dir not in created_dirs:
+                            try:
+                                os.makedirs(camera_dir, exist_ok=True)
+                                created_dirs.add(camera_dir)
+                                print(f"[信息] 创建目录: {camera_dir}")
+                            except FileExistsError:
+                                created_dirs.add(camera_dir)
+                        
+                        # 如果需要缩放
+                        save_frame = frame
+                        if self.resize_width > 0 and self.resize_height > 0:
+                            save_frame = cv2.resize(frame, (self.resize_width, self.resize_height))
+                        
+                        # 文件名格式: IP_时间.jpg
+                        filename = f"{camera_ip}_{time_str}.jpg"
+                        filepath = os.path.join(camera_dir, filename)
+                        file_info = f"{date_str}/{camera_ip}/{filename}"
+                        
+                        # 异步保存图像（不阻塞捕获线程）
+                        self.write_executor.submit(self._async_save_image, filepath, save_frame.copy(), file_info)
+                        
+                        last_capture_time = current_time
+                else:
+                    # 未到捕获时间，休眠等待
+                    time.sleep(read_interval)
         
         except Exception as e:
             print(f"[错误] 摄像头 {camera_id} ({camera_ip}) 捕获异常: {e}")
@@ -330,32 +228,39 @@ class CameraCapture:
             thread.join(timeout=2)
         
         self.capture_threads.clear()
+        
+        # 等待所有文件写入完成
+        print("[等待] 正在完成剩余的文件写入...")
+        self.write_executor.shutdown(wait=True)
         print("[完成] 所有捕获线程已停止")
+
+
+def get_resource_path(relative_path):
+    """获取资源文件的绝对路径（兼容PyInstaller打包）"""
+    try:
+        # PyInstaller创建临时文件夹，将路径存储在_MEIPASS中
+        base_path = sys._MEIPASS
+    except AttributeError:
+        # 未打包时，使用脚本所在目录
+        base_path = os.path.dirname(os.path.abspath(__file__))
+    
+    return os.path.join(base_path, relative_path)
 
 
 def load_config(config_file="config.json"):
     """加载配置文件"""
-    if os.path.exists(config_file):
+    # 获取配置文件的正确路径（兼容打包后）
+    config_path = get_resource_path(config_file)
+    
+    if os.path.exists(config_path):
         try:
-            with open(config_file, 'r', encoding='utf-8') as f:
+            with open(config_path, 'r', encoding='utf-8') as f:
                 return json.load(f)
         except Exception as e:
             print(f"[警告] 加载配置文件失败: {e}")
+    else:
+        print(f"[警告] 配置文件不存在: {config_path}")
     return {}
-
-
-def save_discovered_cameras(cameras, filename="discovered_cameras.json"):
-    """保存发现的摄像头信息"""
-    try:
-        data = {
-            "scan_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "cameras": [{"ip": ip, "ports": ports} for ip, ports in cameras]
-        }
-        with open(filename, 'w', encoding='utf-8') as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
-        print(f"[保存] 摄像头信息已保存到: {filename}")
-    except Exception as e:
-        print(f"[错误] 保存摄像头信息失败: {e}")
 
 
 def main():
