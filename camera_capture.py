@@ -26,7 +26,8 @@ class CameraCapture:
     _IP_PATTERN = re.compile(r'\b(?:\d{1,3}\.){3}\d{1,3}\b')
     
     def __init__(self, camera_urls, save_root_dir="captured_images", capture_interval=1.0, 
-                 jpeg_quality=75, resize_width=0, resize_height=0, min_free_space_gb=5.0):
+                 jpeg_quality=75, resize_width=0, resize_height=0, min_free_space_gb=5.0,
+                 frame_failure_reconnect_threshold=5, reconnect_interval=5.0):
         """
         初始化捕获器
         :param camera_urls: 摄像头URL列表
@@ -44,6 +45,8 @@ class CameraCapture:
         self.resize_width = resize_width
         self.resize_height = resize_height
         self.min_free_space_gb = min_free_space_gb
+        self.frame_failure_reconnect_threshold = max(1, int(frame_failure_reconnect_threshold))
+        self.reconnect_interval = max(0.5, float(reconnect_interval))
         self.is_running = False
         self.capture_threads = []
         self.disk_space_ok = True  # 磁盘空间是否充足
@@ -129,6 +132,17 @@ class CameraCapture:
             time.sleep(0.5)
         return None
     
+    def _reconnect_camera(self, camera_id, camera_ip, url):
+        while self.is_running:
+            print(f"[重连] 摄像头 {camera_id} ({camera_ip}) 正在尝试重连...")
+            cap = self._try_connect(url)
+            if cap:
+                print(f"[重连成功] 摄像头 {camera_id} ({camera_ip}) 已恢复连接")
+                return cap
+            print(f"[重连失败] 摄像头 {camera_id} ({camera_ip})，将在 {self.reconnect_interval}秒后重试")
+            time.sleep(self.reconnect_interval)
+        return None
+    
     def _async_save_image(self, filepath, frame, file_info):
         """异步保存图像（在线程池中执行）"""
         try:
@@ -157,6 +171,7 @@ class CameraCapture:
         current_date = None
         camera_dir = None
         created_dirs = set()  # 已创建的目录缓存
+        consecutive_failures = 0
         
         # 休眠间隔：使用更精确的检查频率
         # 对于短间隔使用更频繁的检查，对于长间隔减少CPU占用
@@ -196,14 +211,21 @@ class CameraCapture:
                         print(f"[警告] 摄像头 {camera_id} 缓冲区积累了 {grabbed_count} 帧（耗时{grab_duration*1000:.0f}ms）")
                     
                     if not ret or frame is None:
-                        print(f"[警告] 摄像头 {camera_id} ({camera_ip}) 读取帧失败，尝试重连...")
+                        consecutive_failures += 1
+                        print(f"[警告] 摄像头 {camera_id} ({camera_ip}) 读取帧失败 (连续{consecutive_failures}次)")
+                        if consecutive_failures < self.frame_failure_reconnect_threshold:
+                            continue
+                        print(f"[警告] 摄像头 {camera_id} ({camera_ip}) 连续读取帧失败次数达到阈值 {self.frame_failure_reconnect_threshold}，开始重连...")
                         cap.release()
-                        cap = self._try_connect(url)
+                        cap = self._reconnect_camera(camera_id, camera_ip, url)
                         if not cap:
-                            print(f"[错误] 摄像头 {camera_id} ({camera_ip}) 重连失败，停止捕获")
+                            print(f"[错误] 摄像头 {camera_id} ({camera_ip}) 自动重连失败，停止捕获")
                             break
-                        # 重连后不重置时间，保持原有的捕获节奏
+                        consecutive_failures = 0
+                        last_capture_time = time.time()
                         continue
+                    else:
+                        consecutive_failures = 0
                     
                     # 如果日期变了，创建新的日期文件夹
                     if date_str != current_date:
@@ -277,13 +299,17 @@ class CameraCapture:
                             # grab失败可能是断流，尝试读取一帧来验证连接
                             ret, _ = cap.read()
                             if not ret:
-                                print(f"[警告] 摄像头 {camera_id} ({camera_ip}) 连接异常，尝试重连...")
-                                cap.release()
-                                cap = self._try_connect(url)
-                                if not cap:
-                                    print(f"[错误] 摄像头 {camera_id} ({camera_ip}) 重连失败")
-                                    break
-                                last_capture_time = time.time()  # 重连后重置时间
+                                consecutive_failures += 1
+                                print(f"[警告] 摄像头 {camera_id} ({camera_ip}) 连接异常 (连续{consecutive_failures}次)")
+                                if consecutive_failures >= self.frame_failure_reconnect_threshold:
+                                    print(f"[警告] 摄像头 {camera_id} ({camera_ip}) 连续连接异常次数达到阈值 {self.frame_failure_reconnect_threshold}，开始重连...")
+                                    cap.release()
+                                    cap = self._reconnect_camera(camera_id, camera_ip, url)
+                                    if not cap:
+                                        print(f"[错误] 摄像头 {camera_id} ({camera_ip}) 自动重连失败")
+                                        break
+                                    consecutive_failures = 0
+                                    last_capture_time = time.time()  # 重连后重置时间
                     except Exception as e:
                         print(f"[错误] 摄像头 {camera_id} grab异常: {e}")
                     
@@ -292,7 +318,8 @@ class CameraCapture:
         except Exception as e:
             print(f"[错误] 摄像头 {camera_id} ({camera_ip}) 捕获异常: {e}")
         finally:
-            cap.release()
+            if cap is not None:
+                cap.release()
             print(f"[停止] 摄像头 {camera_id} ({camera_ip}) 已停止捕获")
     
     def start_capture(self):
@@ -388,6 +415,8 @@ def main():
     resize_width = config.get("resize_width", 0)
     resize_height = config.get("resize_height", 0)
     min_free_space_gb = config.get("min_free_space_gb", 5.0)
+    frame_failure_reconnect_threshold = config.get("frame_failure_reconnect_threshold", 5)
+    reconnect_interval = config.get("reconnect_interval", 5.0)
     
     # 检查配置
     if not camera_urls:
@@ -407,6 +436,8 @@ def main():
     print(f"[配置] 捕获间隔: {capture_interval}秒")
     print(f"[配置] JPEG质量: {jpeg_quality}% (1-100)")
     print(f"[配置] 最小剩余空间: {min_free_space_gb}GB")
+    print(f"[配置] 连续取帧失败阈值: {frame_failure_reconnect_threshold}")
+    print(f"[配置] 重连间隔: {reconnect_interval}秒")
     if resize_width > 0 and resize_height > 0:
         print(f"[配置] 分辨率缩放: {resize_width}x{resize_height}")
     else:
@@ -426,7 +457,9 @@ def main():
                                    jpeg_quality=jpeg_quality,
                                    resize_width=resize_width,
                                    resize_height=resize_height,
-                                   min_free_space_gb=min_free_space_gb)
+                                   min_free_space_gb=min_free_space_gb,
+                                   frame_failure_reconnect_threshold=frame_failure_reconnect_threshold,
+                                   reconnect_interval=reconnect_interval)
     valid_urls = []
     
     for url in camera_urls:
@@ -456,7 +489,9 @@ def main():
                              jpeg_quality=jpeg_quality,
                              resize_width=resize_width,
                              resize_height=resize_height,
-                             min_free_space_gb=min_free_space_gb)
+                             min_free_space_gb=min_free_space_gb,
+                             frame_failure_reconnect_threshold=frame_failure_reconnect_threshold,
+                             reconnect_interval=reconnect_interval)
     capturer.start_capture()
     
     # 运行直到用户中断

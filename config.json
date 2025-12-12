@@ -15,5 +15,7 @@
   "comment": "图片保存格式: save_root_dir/日期/摄像头IP/IP_时间.jpg",
   "comment2": "jpeg_quality: 图片质量 1-100，推荐60-85，默认75",
   "comment3": "resize_width/height: 缩放分辨率，0表示不缩放",
-  "comment4": "min_free_space_gb: 磁盘最小剩余空间(GB)，低于此值时停止保存图片，默认5GB"
+  "comment4": "min_free_space_gb: 磁盘最小剩余空间(GB)，低于此值时停止保存图片，默认5GB",
+  "frame_failure_reconnect_threshold": 5,
+  "reconnect_interval": 5.0
 }
