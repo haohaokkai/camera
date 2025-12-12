@@ -46,10 +46,16 @@ pip install opencv-python numpy
 ```json
 {
   "camera_urls": [
-    "rtsp://admin:@192.168.10.10:554/"
+    "rtsp://admin:@192.168.10.10:554/",
+    "rtsp://admin:@192.168.10.11:554/",
+    "rtsp://admin:@192.168.10.12:554/",
+    "rtsp://admin:@192.168.10.13:554/",
+    "rtsp://admin:@192.168.10.14:554/",
+    "rtsp://admin:@192.168.10.15:554/"
   ],
-  "save_root_dir": "G:/work/eggNest/camera/images",
-  "capture_interval": 1.0
+  "save_root_dir": "E:/camera_img",
+  "capture_interval": 2.0,
+  "jpeg_quality": 90
 }
 ```
 
@@ -87,6 +93,16 @@ G:/work/eggNest/camera/images/    ← 根目录
 │   └── ...
 ```
 
+### 当前配置说明
+
+当前已配置 **6个摄像头**（192.168.10.10-15），配置详情：
+
+- **摄像头数量**: 6个
+- **IP范围**: 192.168.10.10 - 192.168.10.15
+- **捕获间隔**: 2秒/张
+- **图片质量**: 90%
+- **保存路径**: E:/camera_img
+
 ### 多摄像头配置示例
 
 ```json
@@ -96,7 +112,9 @@ G:/work/eggNest/camera/images/    ← 根目录
     "rtsp://admin:password@192.168.10.11:554/stream",
     "rtsp://192.168.10.12:554/live"
   ],
-  "save_root_dir": "D:/camera_images"
+  "save_root_dir": "E:/camera_img",
+  "capture_interval": 2.0,
+  "jpeg_quality": 90
 }
 ```
 
